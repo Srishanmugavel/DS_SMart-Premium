@@ -1,0 +1,400 @@
+# main.py
+"""
+Smart Premium Insurance Recommendation - FastAPI backend
+
+Features:
+ - Train models from CSV: /train (POST)
+ - Predict from JSON: /predict (POST)
+ - Explain via permutation importance: /explain (POST)
+ - Health check: /health
+ - Persist models/pipelines to disk (joblib)
+ - Basic API key protection for /train and /explain endpoints
+
+Run:
+    pip install -r requirements.txt
+    uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+Author: Generated for DS_Smart Premium
+"""
+
+import os
+import io
+import json
+from typing import List, Optional, Dict, Any
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from fastapi import FastAPI, HTTPException, Body, Header, Depends
+from pydantic import BaseModel, Field
+import joblib
+
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler, OrdinalEncoder
+from sklearn.impute import SimpleImputer
+from sklearn.ensemble import HistGradientBoostingRegressor, HistGradientBoostingClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import classification_report, mean_squared_error, r2_score
+from sklearn.inspection import permutation_importance
+
+# -------------------------
+# Config & storage paths
+# -------------------------
+ROOT = Path(__file__).parent
+MODEL_DIR = ROOT / "models"
+MODEL_DIR.mkdir(exist_ok=True)
+CLASSIFIER_PATH = MODEL_DIR / "tier_classifier.joblib"
+REGRESSOR_PATH = MODEL_DIR / "premium_regressor.joblib"
+PIPELINE_PATH = MODEL_DIR / "preproc_pipeline.joblib"
+
+# API Key for admin operations (train/explain)
+ADMIN_API_KEY = os.environ.get("SMART_PREMIUM_ADMIN_KEY", "changeme123")  # override in prod
+
+app = FastAPI(title="Smart Premium Insurance Recommendation", version="1.0")
+
+# -------------------------
+# Data schema examples
+# -------------------------
+# Expected input CSV columns for training:
+# customer_id,age,gender,region,vehicle_age,vehicle_value,driving_experience,claims_last_3yrs,policy_tenure,existing_cover,preferred_tier (Basic/Standard/Premium),annual_premium
+#
+# - preferred_tier is the target classification label (optional if you want to infer from premium)
+# - annual_premium is the numeric target regression variable
+#
+# Example JSON for /predict (single):
+# {
+#   "age": 34,
+#   "gender": "Male",
+#   "region": "South",
+#   "vehicle_age": 3,
+#   "vehicle_value": 600000,
+#   "driving_experience": 12,
+#   "claims_last_3yrs": 0,
+#   "policy_tenure": 1,
+#   "existing_cover": "Yes"
+# }
+#
+# The fields accepted are determined from `FEATURES` below.
+
+# -------------------------
+# Modeling metadata
+# -------------------------
+# Define feature groups and default order
+NUMERIC_FEATURES = ["age", "vehicle_age", "vehicle_value", "driving_experience", "claims_last_3yrs", "policy_tenure"]
+CATEGORICAL_FEATURES = ["gender", "region", "existing_cover"]
+ALL_FEATURES = NUMERIC_FEATURES + CATEGORICAL_FEATURES
+
+CLASS_LABEL = "preferred_tier"   # values: Basic, Standard, Premium
+REGRESSION_LABEL = "annual_premium"  # numeric
+
+# -------------------------
+# Pydantic models (request/response)
+# -------------------------
+class PredictRequest(BaseModel):
+    # allow flexible input: accept all features, optional ones will be imputed
+    age: Optional[float] = None
+    gender: Optional[str] = None
+    region: Optional[str] = None
+    vehicle_age: Optional[float] = None
+    vehicle_value: Optional[float] = None
+    driving_experience: Optional[float] = None
+    claims_last_3yrs: Optional[float] = None
+    policy_tenure: Optional[float] = None
+    existing_cover: Optional[str] = None
+
+class PredictResponse(BaseModel):
+    recommended_tier: str
+    tier_probs: Dict[str, float]
+    predicted_premium: float
+
+class TrainResponse(BaseModel):
+    message: str
+    classifier_report: Dict[str, Any]
+    regression_metrics: Dict[str, float]
+
+class ExplainResponse(BaseModel):
+    numeric_feature_importance: Dict[str, float]
+    categorical_feature_importance: Dict[str, float]
+
+# -------------------------
+# Helpers: pipeline build / save / load
+# -------------------------
+def build_preprocessing_pipeline(numeric_feats=NUMERIC_FEATURES, categorical_feats=CATEGORICAL_FEATURES):
+    """Return a ColumnTransformer pipeline that imputes and encodes features."""
+    # Numeric pipeline: impute (median) + scale
+    numeric_pipeline = Pipeline([
+        ("impute", SimpleImputer(strategy="median")),
+        ("scale", StandardScaler())
+    ])
+
+    # Categorical pipeline: impute (constant 'missing') + onehot encode (handle unknown)
+    categorical_pipeline = Pipeline([
+        ("impute", SimpleImputer(strategy="constant", fill_value="__missing__")),
+        ("onehot", OneHotEncoder(handle_unknown="ignore", sparse=False))
+    ])
+
+    preproc = ColumnTransformer(transformers=[
+        ("num", numeric_pipeline, numeric_feats),
+        ("cat", categorical_pipeline, categorical_feats)
+    ], remainder="drop", sparse_threshold=0)
+
+    return preproc
+
+def save_objects(preproc, classifier, regressor):
+    joblib.dump(preproc, PIPELINE_PATH)
+    joblib.dump(classifier, CLASSIFIER_PATH)
+    joblib.dump(regressor, REGRESSOR_PATH)
+
+def load_objects():
+    if not PIPELINE_PATH.exists() or not CLASSIFIER_PATH.exists() or not REGRESSOR_PATH.exists():
+        return None, None, None
+    preproc = joblib.load(PIPELINE_PATH)
+    classifier = joblib.load(CLASSIFIER_PATH)
+    regressor = joblib.load(REGRESSOR_PATH)
+    return preproc, classifier, regressor
+
+# -------------------------
+# Utilities
+# -------------------------
+def verify_features_present(df: pd.DataFrame):
+    missing = [f for f in ALL_FEATURES if f not in df.columns]
+    if missing:
+        raise ValueError(f"Missing required features in dataset: {missing}")
+
+def preprocess_df(preproc, df: pd.DataFrame) -> np.ndarray:
+    # Ensure consistent columns order
+    X = df[ALL_FEATURES].copy()
+    return preproc.transform(X)
+
+# -------------------------
+# Authentication dependency
+# -------------------------
+def require_admin_key(x_api_key: str = Header(...)):
+    if x_api_key != ADMIN_API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid or missing admin API key")
+    return True
+
+# -------------------------
+# API Endpoints
+# -------------------------
+@app.get("/health")
+def health():
+    preproc, clf, reg = load_objects()
+    status = {
+        "mode": "ready" if preproc is not None and clf is not None and reg is not None else "untrained",
+        "models_exist": preproc is not None
+    }
+    return {"status": status}
+
+@app.post("/train", response_model=TrainResponse)
+def train(
+    csv_bytes: bytes = Body(..., media_type="text/csv"),
+    admin: bool = Depends(require_admin_key),
+    test_size: float = 0.2
+):
+    """
+    Train models from a CSV file sent as raw bytes in the POST body (text/csv).
+    The CSV must contain the feature columns and the target columns:
+        - preferred_tier (Basic/Standard/Premium)
+        - annual_premium (numeric)
+    Returns training metrics and saves model artifacts to disk.
+    """
+    try:
+        # read csv bytes into DataFrame
+        df = pd.read_csv(io.BytesIO(csv_bytes))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not read CSV: {e}")
+
+    # Validate presence of features + targets
+    try:
+        verify_features_present(df)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if CLASS_LABEL not in df.columns or REGRESSION_LABEL not in df.columns:
+        raise HTTPException(status_code=400, detail=f"CSV must contain '{CLASS_LABEL}' and '{REGRESSION_LABEL}' columns.")
+
+    # Clean: drop rows with null targets
+    df = df.dropna(subset=[CLASS_LABEL, REGRESSION_LABEL]).reset_index(drop=True)
+
+    # Split
+    X = df[ALL_FEATURES]
+    y_class = df[CLASS_LABEL].astype(str)
+    y_reg = df[REGRESSION_LABEL].astype(float)
+
+    X_train, X_test, yclass_train, yclass_test, yreg_train, yreg_test = train_test_split(
+        X, y_class, y_reg, test_size=test_size, random_state=42, stratify=y_class
+    )
+
+    # Build preprocessing
+    preproc = build_preprocessing_pipeline()
+
+    # Fit preproc
+    preproc.fit(X_train)
+
+    # Transform training data
+    X_train_trans = preproc.transform(X_train)
+    X_test_trans = preproc.transform(X_test)
+
+    # Classifier (tier recommendation)
+    clf = HistGradientBoostingClassifier(random_state=42, max_iter=300)
+    clf.fit(X_train_trans, yclass_train)
+
+    # Regressor (premium prediction)
+    reg = HistGradientBoostingRegressor(random_state=42, max_iter=400)
+    reg.fit(X_train_trans, yreg_train)
+
+    # Evaluate
+    yclass_pred = clf.predict(X_test_trans)
+    yclass_proba = {cls: list(probs) for cls, probs in zip(clf.classes_, clf.predict_proba(X_test_trans).T)}
+    class_report = classification_report(yclass_test, yclass_pred, output_dict=True, zero_division=0)
+
+    yreg_pred = reg.predict(X_test_trans)
+    mse = mean_squared_error(yreg_test, yreg_pred)
+    rmse = mse ** 0.5
+    r2 = r2_score(yreg_test, yreg_pred)
+
+    # Persist
+    save_objects(preproc, clf, reg)
+
+    return {
+        "message": f"Training complete. Models saved to {str(MODEL_DIR)}",
+        "classifier_report": class_report,
+        "regression_metrics": {"rmse": float(rmse), "r2": float(r2)}
+    }
+
+@app.post("/predict", response_model=PredictResponse)
+def predict(payload: PredictRequest):
+    """
+    Predict recommended tier and premium for one input.
+    """
+    preproc, clf, reg = load_objects()
+    if preproc is None or clf is None or reg is None:
+        raise HTTPException(status_code=500, detail="Models not trained. Call /train first (protected endpoint).")
+
+    # Build DataFrame from payload and ensure columns exist
+    data = {f: getattr(payload, f) for f in ALL_FEATURES}
+    df = pd.DataFrame([data], columns=ALL_FEATURES)
+
+    # Preprocess and predict
+    X_trans = preprocess_df(preproc, df)
+    tier_proba = clf.predict_proba(X_trans)[0]
+    classes = list(clf.classes_)
+    probs = {cls: float(p) for cls, p in zip(classes, tier_proba)}
+    recommended_tier = classes[int(np.argmax(tier_proba))]
+    predicted_premium = float(reg.predict(X_trans)[0])
+
+    return {
+        "recommended_tier": recommended_tier,
+        "tier_probs": probs,
+        "predicted_premium": predicted_premium
+    }
+
+@app.post("/explain", response_model=ExplainResponse)
+def explain(csv_bytes: bytes = Body(..., media_type="text/csv"), admin: bool = Depends(require_admin_key), n_repeats: int = 10):
+    """
+    Compute permutation importance for numeric and categorical features using a small holdout sample.
+    Accepts a CSV body (same format as /train) to use as a holdout sample for explanation.
+    Protected by admin key.
+    """
+    preproc, clf, reg = load_objects()
+    if preproc is None or clf is None or reg is None:
+        raise HTTPException(status_code=500, detail="Models not trained. Call /train first.")
+
+    try:
+        df = pd.read_csv(io.BytesIO(csv_bytes))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not read CSV: {e}")
+    try:
+        verify_features_present(df)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    # Use a small sample (max 200 rows) for speed
+    sample = df.sample(n=min(200, len(df)), random_state=42).reset_index(drop=True)
+    X = sample[ALL_FEATURES]
+    X_trans = preproc.transform(X)
+
+    # permutation importance on regressor (predict_premium) and classifier (for class probability of recommended tier)
+    # We'll compute importance on regressor predictions (as a representative signal)
+    r = permutation_importance(reg, X_trans, sample[REGRESSION_LABEL].astype(float) if REGRESSION_LABEL in sample.columns else reg.predict(X_trans),
+                               n_repeats=n_repeats, random_state=42, n_jobs=1)
+    # But mapping back to feature names requires knowing the transformer output order (one-hot expands categories).
+    # We'll compute simple grouped importances:
+    feature_names = []
+    # numeric features map directly to first len(NUMERIC_FEATURES) columns
+    numeric_names = NUMERIC_FEATURES
+    # categorical features were one-hot encoded; we will sum their importances across encoded columns
+    # get transformers feature indices from preproc
+    # ColumnTransformer in sklearn does not expose column mapping straightforwardly; but we know the order: numeric then category
+    num_cols = len(NUMERIC_FEATURES)
+    total_importances = r.importances_mean  # array length = transformed feature count
+
+    # numeric part
+    numeric_importances = {name: float(total_importances[i]) for i, name in enumerate(numeric_names)}
+
+    # categorical part - we need to know how many columns each categorical encoder produced
+    # Approach: use preproc.transform on a tiny DataFrame with unique values to see column counts.
+    helper_df = pd.DataFrame([{c: ("__val__" if c in NUMERIC_FEATURES else f"__cat_{i}__") for i, c in enumerate(ALL_FEATURES)}])
+    # Instead create a row with distinct values for each categorical to force unique categories
+    helper_row = {}
+    for c in NUMERIC_FEATURES:
+        helper_row[c] = 0.0
+    for i, c in enumerate(CATEGORICAL_FEATURES):
+        helper_row[c] = f"__unique_{i}__"
+    helper = pd.DataFrame([helper_row])
+    transformed_helper = preproc.transform(helper)
+    total_transformed = transformed_helper.shape[1]
+    # compute number of categorical columns = total_transformed - num_cols
+    cat_total_cols = total_transformed - num_cols
+    # We don't know splits per categorical column; instead approximate equal split or use encoder categories_
+    cat_pipeline = None
+    for name, pipeline, cols in preproc.transformers_:
+        if name == "cat":
+            cat_pipeline = pipeline
+            cat_cols = cols
+            break
+    categorical_importances = {}
+    if cat_pipeline is not None:
+        # get encoder object inside pipeline
+        encoder = cat_pipeline.named_steps["onehot"]
+        categories_list = encoder.categories_
+        # categories_list length == len(CATEGORICAL_FEATURES)
+        start_idx = num_cols
+        for c_name, cats in zip(CATEGORICAL_FEATURES, categories_list):
+            k = len(cats)
+            # sum importance across k columns
+            vals = total_importances[start_idx:start_idx + k]
+            categorical_importances[c_name] = float(vals.sum())
+            start_idx += k
+    else:
+        # fallback: distribute categorical importances evenly
+        avg_cat_imp = float(total_importances[num_cols:].sum() / max(1, len(CATEGORICAL_FEATURES)))
+        categorical_importances = {c: avg_cat_imp for c in CATEGORICAL_FEATURES}
+
+    return {
+        "numeric_feature_importance": numeric_importances,
+        "categorical_feature_importance": categorical_importances
+    }
+
+# -------------------------
+# Utility endpoint to download model artifacts (for admin)
+# -------------------------
+@app.get("/download_artifacts")
+def download_artifacts(admin: bool = Depends(require_admin_key)):
+    """
+    Return a JSON listing of model artifact paths and sizes.
+    (Not returning binary files; extend if you need direct downloads)
+    """
+    files = []
+    for p in [PIPELINE_PATH, CLASSIFIER_PATH, REGRESSOR_PATH]:
+        if p.exists():
+            files.append({"path": str(p), "size_bytes": p.stat().st_size})
+    return {"artifacts": files}
+
+# -------------------------
+# If run as script
+# -------------------------
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
